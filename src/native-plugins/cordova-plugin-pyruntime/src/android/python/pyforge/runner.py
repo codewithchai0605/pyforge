@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import atexit
 import builtins
+import linecache
 import os
 import sys
 import threading
@@ -86,6 +87,8 @@ def run_script(session: core.Session, req: dict) -> int:
 
         if "code" in req and req["code"] is not None:
             source = req["code"]
+            # The saved file can differ from the editor buffer used in this run.
+            linecache.cache[path] = (len(source), None, source.splitlines(keepends=True), path)
         else:
             with tokenize.open(path) as f:  # honours `# -*- coding: -*-`
                 source = f.read()

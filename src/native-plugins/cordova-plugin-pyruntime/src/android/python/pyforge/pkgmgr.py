@@ -19,6 +19,7 @@ wheels at runtime depend on Chaquopy-compatible builds being available.
 
 from __future__ import annotations
 
+import csv
 import difflib
 import email.parser
 import gzip
@@ -36,6 +37,7 @@ import urllib.error
 import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Iterator
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import Callable, Optional
@@ -582,13 +584,49 @@ def _safe_join(root: str, member: str) -> str:
     return target
 
 
-def _unpack(wheel_path: str, site: str) -> tuple[str, str]:
-    """Extract a wheel into `site`. Returns (name, version)."""
-    root = os.path.realpath(site)
-    staging = tempfile.mkdtemp(prefix="unpack-", dir=_cache_dir())
+class _SiteUpdate:
+    """Track overwritten files so an install can undo a partial commit."""
+
+    def __init__(self, work: str) -> None:
+        self.work = work
+        self.undo: list[Callable[[], None]] = []
+        self.removed_from: set[str] = set()
+
+    def remove(self, path: str) -> None:
+        if os.path.lexists(path):
+            backup = os.path.join(self.work, f"backup-{len(self.undo)}")
+            os.replace(path, backup)
+            self.undo.append(lambda: os.replace(backup, path))
+
+    def _ensure_directory(self, path: str) -> None:
+        if not os.path.isdir(path):
+            self._ensure_directory(os.path.dirname(path))
+            os.mkdir(path)
+            self.undo.append(lambda: os.rmdir(path))
+
+    def put(self, source: str, path: str) -> None:
+        self._ensure_directory(os.path.dirname(path))
+        if os.path.isdir(path):
+            raise PkgError(f"Cannot install a file over a directory: {path}")
+        self.remove(path)
+        os.replace(source, path)
+        self.undo.append(lambda: os.unlink(path))
+
+    def put_metadata(self, source: str, path: str) -> None:
+        self.remove(path)
+        os.replace(source, path)
+        self.undo.append(lambda: shutil.rmtree(path))
+
+    def rollback(self) -> None:
+        for undo in reversed(self.undo):
+            undo()
+
+
+def _unpack(wheel_path: str, root: str, update: _SiteUpdate) -> tuple[str, str]:
+    """Validate and stage a wheel before replacing its installed files."""
+    staging = tempfile.mkdtemp(prefix="unpack-", dir=update.work)
     try:
         with zipfile.ZipFile(wheel_path) as z:
-            z.testzip()
             for info in z.infolist():
                 if info.is_dir():
                     continue
@@ -615,25 +653,37 @@ def _unpack(wheel_path: str, site: str) -> tuple[str, str]:
                     shutil.copytree(src, staging, dirs_exist_ok=True)
             shutil.rmtree(data_dir)
 
-        # Replace any previous version first so no stale files linger.
-        _remove_dist(canonicalize_name(name))
-        for entry in os.listdir(staging):
-            target = os.path.join(root, entry)
-            if os.path.isdir(target) and os.path.isdir(os.path.join(staging, entry)):
-                shutil.copytree(
-                    os.path.join(staging, entry), target, dirs_exist_ok=True
-                )
-            else:
-                shutil.move(os.path.join(staging, entry), target)
-        with open(os.path.join(root, dist_infos[0], "INSTALLER"), "w") as f:
+        with open(os.path.join(staging, dist_infos[0], "INSTALLER"), "w") as f:
             f.write("pyforge\n")
-        _record_native_libs(root, dist_infos[0])
+
+        old = _site_dists().get(canonicalize_name(name))
+        if old:
+            info_dir = os.path.realpath(old[1])
+            for path in _recorded_paths(root, info_dir):
+                if not path.startswith(info_dir + os.sep) and (os.path.isfile(path) or os.path.islink(path)):
+                    update.remove(path)
+                    update.removed_from.add(os.path.dirname(path))
+            update.remove(info_dir)
+
+        # Install metadata last, once the package's modules are in place.
+        for entry in os.listdir(staging):
+            if entry == dist_infos[0]:
+                continue
+            source = os.path.join(staging, entry)
+            if os.path.isdir(source):
+                for directory, _, files in os.walk(source):
+                    for filename in files:
+                        local = os.path.join(directory, filename)
+                        update.put(local, _safe_join(root, os.path.relpath(local, staging)))
+            else:
+                update.put(source, _safe_join(root, entry))
+        update.put_metadata(os.path.join(staging, dist_infos[0]), os.path.join(root, dist_infos[0]))
         return name, version
     finally:
         shutil.rmtree(staging, ignore_errors=True)
 
 
-def _record_native_libs(site: str, dist_info: str) -> None:
+def _record_native_libs(site: str, update: _SiteUpdate) -> None:
     """Remember shared libraries that other wheels' extensions link against.
 
     Chaquopy ships non-Python libraries (libopenblas, libc++ ...) as ordinary
@@ -651,8 +701,10 @@ def _record_native_libs(site: str, dist_info: str) -> None:
     except (OSError, ValueError):
         known = []
     merged = sorted(set(known) | {os.path.join("chaquopy", "lib", l) for l in libs})
-    with open(path, "w") as f:
+    staged = os.path.join(update.work, "preload.json")
+    with open(staged, "w") as f:
         json.dump(merged, f)
+    update.put(staged, path)
 
 
 def install(specs: list[str], progress: Progress = lambda e: None) -> dict:
@@ -709,14 +761,26 @@ def install(specs: list[str], progress: Progress = lambda e: None) -> dict:
         chosen[key] = (pick, local)
         queue.extend(_wheel_requirements(local, extras[key]))
 
-    # Last chance to back out: everything is downloaded and verified, nothing
-    # has touched site-packages yet. Past this point the (fast, local) unpack
-    # runs to completion so we never leave a half-installed package.
+    # Cancellation is checked before changing any installed files.
     _check_cancel()
-    for key, (wheel, local) in chosen.items():
-        log(f"Installing {key} {wheel.version}")
-        name, version = _unpack(local, site)
-        installed.append({"name": canonicalize_name(name), "version": version})
+    if chosen:
+        root = os.path.realpath(site)
+        update = _SiteUpdate(tempfile.mkdtemp(prefix=".pyforge-install-", dir=root))
+        try:
+            for key, (wheel, local) in chosen.items():
+                log(f"Installing {key} {wheel.version}")
+                name, version = _unpack(local, root, update)
+                installed.append({"name": canonicalize_name(name), "version": version})
+            _record_native_libs(root, update)
+        except BaseException:
+            try:
+                update.rollback()
+            except OSError as error:
+                raise PkgError(f"Could not restore the package files saved in {update.work}: {error}") from error
+            shutil.rmtree(update.work, ignore_errors=True)
+            raise
+        shutil.rmtree(update.work, ignore_errors=True)
+        _clean_package_dirs(root, update.removed_from)
 
     if sys.modules.get("importlib"):
         import importlib
@@ -738,30 +802,20 @@ def _dependents(name: str) -> list[str]:
     return sorted(out)
 
 
-def _remove_dist(canon: str) -> int:
-    dists = _site_dists()
-    if canon not in dists:
-        return 0
-    _, info_dir = dists[canon]
-    site = os.path.realpath(_site())
-    removed = 0
+def _recorded_paths(site: str, info_dir: str) -> Iterator[str]:
     record = os.path.join(info_dir, "RECORD")
-    dirs: set[str] = set()
     if os.path.exists(record):
-        with open(record, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                rel = line.split(",", 1)[0].strip().strip('"')
-                if not rel:
+        with open(record, encoding="utf-8", errors="replace", newline="") as f:
+            for row in csv.reader(f):
+                if not row or not row[0]:
                     continue
                 try:
-                    path = _safe_join(site, rel)
+                    yield _safe_join(site, row[0])
                 except PkgError:
                     continue
-                if os.path.isfile(path) or os.path.islink(path):
-                    os.remove(path)
-                    removed += 1
-                    dirs.add(os.path.dirname(path))
-    shutil.rmtree(info_dir, ignore_errors=True)
+
+
+def _clean_package_dirs(site: str, dirs: set[str]) -> None:
     # Tidy now-empty package directories, deepest first. Python writes
     # __pycache__/*.pyc next to the sources at import time; those were never
     # in the wheel's RECORD, so they'd otherwise keep every directory alive.
@@ -774,6 +828,23 @@ def _remove_dist(canon: str) -> int:
             except OSError:
                 break
             cur = os.path.dirname(cur)
+
+
+def _remove_dist(canon: str) -> int:
+    dists = _site_dists()
+    if canon not in dists:
+        return 0
+    _, info_dir = dists[canon]
+    site = os.path.realpath(_site())
+    removed = 0
+    dirs: set[str] = set()
+    for path in list(_recorded_paths(site, info_dir)):
+        if os.path.isfile(path) or os.path.islink(path):
+            os.remove(path)
+            removed += 1
+            dirs.add(os.path.dirname(path))
+    shutil.rmtree(info_dir, ignore_errors=True)
+    _clean_package_dirs(site, dirs)
     return removed
 
 

@@ -27,7 +27,7 @@ export interface RunRequest {
   mode?: "script" | "repl";
   /** Absolute filesystem path of the script (what Python's __file__ will be). */
   path?: string;
-  /** Run this text instead of reading `path` (used for unsaved SAF files). */
+  /** Run this editor snapshot instead of reading `path`. */
   code?: string;
   cwd?: string;
   args?: string[];

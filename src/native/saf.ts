@@ -66,6 +66,14 @@ export const saf = {
     return exec<void>("writeFile", [url, content, encoding]);
   },
 
+  writeLocalFile(
+    url: string,
+    content: string,
+    encoding: "utf8" | "base64",
+  ): Promise<void> {
+    return exec<void>("writeLocalFile", [url, content, encoding]);
+  },
+
   createFile(
     parentUrl: string,
     name: string,

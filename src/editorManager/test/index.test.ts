@@ -1,4 +1,4 @@
-import { test, before } from "node:test";
+import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
 
@@ -16,12 +16,18 @@ import { JSDOM } from "jsdom";
  * "MutationObserver is not defined" before `globalThis.MutationObserver`
  * was added below.
  */
+let testWindow: InstanceType<typeof JSDOM>["window"];
 before(() => {
   const dom = new JSDOM(
     '<!doctype html><html><body><div id="host"></div></body></html>',
     { pretendToBeVisual: true },
   );
   const w = dom.window;
+  testWindow = w;
+  Object.assign(w.Range.prototype, {
+    getClientRects: () => [],
+    getBoundingClientRect: () => ({ top: 0, left: 0, bottom: 0, right: 0 }),
+  });
   const g = globalThis as unknown as Record<string, unknown>;
   g.window = w;
   g.document = w.document;
@@ -34,14 +40,17 @@ before(() => {
     ? w.cancelAnimationFrame.bind(w)
     : clearTimeout;
   g.Node = w.Node;
+  g.Window = w.Window;
   g.Text = w.Text;
   g.DocumentFragment = w.DocumentFragment;
   g.Range = w.Range;
   g.Element = w.Element;
   g.HTMLElement = w.HTMLElement;
 });
+after(() => testWindow.close());
 
 const { EditorManager } = await import("../index");
+const { fsOperation, memoryEnsureDirectory } = await import("../../fileSystem");
 
 function freshHost(): HTMLElement {
   const host = document.createElement("div");
@@ -241,4 +250,70 @@ test("newFile never collides with an already-open tab, even with the same name",
     2,
     "two distinct untitled tabs, not one reused tab",
   );
+});
+
+test("overlapping saves keep newer edits dirty and write the newest text last", async () => {
+  const manager = new EditorManager(freshHost());
+  let saved = "original";
+  const writes: { content: string; finish: () => void }[] = [];
+  Object.assign(globalThis, {
+    cordova: {
+      exec(resolve: (value?: string) => void, _reject: unknown, _service: string, action: string, args: string[]) {
+        if (action === "readFile") resolve(saved);
+        else {
+          assert.equal(action, "writeFile");
+          const content = args[1]!;
+          writes.push({ content, finish: () => { saved = content; resolve(); } });
+        }
+      },
+    },
+  });
+  try {
+    const file = await manager.openFile("content://provider/main.py", "main.py");
+    typeInto(manager, " first");
+    const first = manager.save();
+    await Promise.resolve();
+    assert.equal(writes[0]?.content, "original first");
+
+    typeInto(manager, " latest");
+    const second = manager.saveAll();
+    assert.equal(writes.length, 1);
+    writes[0]!.finish();
+    await first;
+    assert.equal(file.dirty(), true);
+    assert.equal(writes[1]?.content, "original first latest");
+    writes[1]!.finish();
+    assert.deepEqual(await second, { saved: 1, failed: [] });
+    assert.equal(saved, "original first latest");
+    assert.equal(file.dirty(), false);
+  } finally {
+    manager.editor.destroy();
+  }
+});
+
+test("renaming a file or its parent preserves the tab, cursor and unsaved text", async () => {
+  const manager = new EditorManager(freshHost());
+  const workspace = fsOperation(memoryEnsureDirectory("mem://rename-edits"));
+  const dir = await workspace.createDirectory("examples");
+  const source = await fsOperation(dir.url).createFile("old.py");
+  await fsOperation(source.url).writeFile("saved\n");
+  try {
+    const tab = await manager.openFile(source.url, source.name, "examples/old.py");
+    typeInto(manager, "unsaved\n");
+    manager.goToLine(2);
+    const position = manager.editor.state.selection.main.head;
+    const renamed = await manager.renameEntry(source, "new.py", "examples/old.py");
+    await manager.renameEntry(dir, "scripts", "examples");
+    const current = manager.activeFile.peek();
+    assert.equal(current?.id, tab.id);
+    assert.equal(current?.name, renamed.name);
+    assert.equal(current?.path, "scripts/new.py");
+    assert.equal(manager.editor.state.selection.main.head, position);
+    assert.equal(manager.getValue(), "saved\nunsaved\n");
+    assert.equal(current?.dirty(), true);
+    await manager.save();
+    assert.equal(await fsOperation(workspace.url + "/scripts/new.py").readFile(), "saved\nunsaved\n");
+  } finally {
+    manager.editor.destroy();
+  }
 });

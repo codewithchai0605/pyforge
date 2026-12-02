@@ -130,3 +130,49 @@ test("tkKeysym maps DOM key names to the Tk names turtle.onkey expects", () => {
     ["Up", "space", "Return", "a", "Escape", "BackSpace"],
   );
 });
+
+test("Android workspace runs the current buffer with the on-disk path and working directory", async () => {
+  const dom = new JSDOM("");
+  const projects = "file:///private/projects/";
+  const entry = {
+    isDirectory: true,
+    toURL: () => projects,
+    createReader() {
+      let pending = true;
+      return {
+        readEntries(done: (entries: unknown[]) => void) {
+          const entries = pending ? [{
+            name: "main.py",
+            isDirectory: false,
+            toURL: () => projects + "main.py",
+            getMetadata: (resolve: (metadata: object) => void) =>
+              resolve({ size: 1, modificationTime: new Date() }),
+          }] : [];
+          pending = false;
+          done(entries);
+        },
+      };
+    },
+  };
+  Object.assign(dom.window, {
+    resolveLocalFileSystemURL: (url: string, done: (result: object) => void) =>
+      done(url === projects ? entry : {
+        getDirectory: (_path: string, _options: object, resolve: (entry: object) => void) => resolve(entry),
+      }),
+  });
+  Object.assign(globalThis, {
+    window: dom.window,
+    cordova: { file: { dataDirectory: "file:///private/" } },
+  });
+  try {
+    const workspace = await createWorkspace({ ...noneRuntime(), kind: "android" }, null);
+    const code = "print('live editor text')";
+    assert.deepEqual(workspace.buildRunRequest(projects + "lib/my%20script.py", "my script.py", code), {
+      path: "/private/projects/lib/my script.py",
+      cwd: "/private/projects/lib",
+      code,
+    });
+  } finally {
+    dom.window.close();
+  }
+});

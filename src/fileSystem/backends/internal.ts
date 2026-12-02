@@ -1,4 +1,5 @@
 import type { FileEntry, FileStats, FsOperation } from "../types";
+import { saf } from "@/native/saf";
 
 /**
  * Backs any plain local URL cordova-plugin-file understands (app-private
@@ -7,7 +8,7 @@ import type { FileEntry, FileStats, FsOperation } from "../types";
  * ../index.ts for how a URL ends up routed to one or the other.
  *
  * cordova-plugin-file's API predates Promises (callback pairs, paginated
- * directory reads, event-based FileWriter) — every function below exists
+ * directory reads) — every function below exists
  * to turn exactly one piece of that into a Promise, nothing more.
  */
 
@@ -80,13 +81,6 @@ async function toFileEntry(entry: CordovaEntry): Promise<FileEntry> {
   };
 }
 
-function base64ToBlob(base64: string): Blob {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  return new Blob([bytes]);
-}
-
 function readFileAsText(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -107,24 +101,6 @@ function readFileAsBase64(file: File): Promise<string> {
       resolve(dataUrl.slice(dataUrl.indexOf(",") + 1));
     };
     reader.readAsDataURL(file);
-  });
-}
-
-/**
- * Overwrites a file's entire content. FileWriter.write() *appends* at the
- * current seek position by default — getting "replace" instead of "append"
- * means truncating to empty first and waiting for *that* operation's own
- * writeend event before starting the real write, not just firing both and
- * hoping they land in order.
- */
-function overwriteWith(writer: FileWriter, blob: Blob): Promise<void> {
-  return new Promise((resolve, reject) => {
-    writer.onerror = (err) => reject(err);
-    writer.onwriteend = () => {
-      writer.onwriteend = () => resolve();
-      writer.write(blob);
-    };
-    writer.truncate(0);
   });
 }
 
@@ -165,15 +141,10 @@ export function internalFs(url: string): FsOperation {
     },
 
     async writeFile(content: string, encoding: "utf8" | "base64" = "utf8") {
-      const entry = (await resolveEntry(url)) as CordovaFileEntry;
-      const writer = await new Promise<FileWriter>((resolve, reject) =>
-        entry.createWriter(resolve, reject),
-      );
-      const blob =
-        encoding === "base64"
-          ? base64ToBlob(content)
-          : new Blob([content], { type: "text/plain" });
-      await overwriteWith(writer, blob);
+      const entry = await resolveEntry(url);
+      if (!entry.isFile || !entry.nativeURL) throw new Error(`Not a local file: ${url}`);
+      // Cordova's moveTo can fall back to copying over the destination.
+      await saf.writeLocalFile(entry.nativeURL, content, encoding);
     },
 
     async createFile(name: string) {
@@ -219,6 +190,10 @@ export function internalFs(url: string): FsOperation {
       const parent = await new Promise<CordovaDirectoryEntry>(
         (resolve, reject) => entry.getParent(resolve, reject),
       );
+      if (newName === entry.name) return toFileEntry(entry);
+      if ((await readAllEntries(parent)).some((sibling) => sibling.name === newName)) {
+        throw new Error(`A file or folder named “${newName}” already exists.`);
+      }
       const renamed = await new Promise<CordovaEntry>((resolve, reject) =>
         entry.moveTo(parent, newName, resolve, reject),
       );

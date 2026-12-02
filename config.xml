@@ -27,12 +27,16 @@
         <preference name="webview" value="com.pyforge.pyruntime.PyForgeWebViewEngine" />
         <!-- The system bars' look is controlled by the app's own CSS background. -->
         <content src="index.html" />
-        <icon density="ldpi" src="res/android/mipmap-mdpi/ic_launcher.png" />
-        <icon density="mdpi" src="res/android/mipmap-mdpi/ic_launcher.png" />
-        <icon density="hdpi" src="res/android/mipmap-hdpi/ic_launcher.png" />
-        <icon density="xhdpi" src="res/android/mipmap-xhdpi/ic_launcher.png" />
-        <icon density="xxhdpi" src="res/android/mipmap-xxhdpi/ic_launcher.png" />
-        <icon density="xxxhdpi" src="res/android/mipmap-xxxhdpi/ic_launcher.png" />
+        <icon density="ldpi" src="res/android/launcher-v2/ic_launcher_ldpi.png" />
+        <icon density="mdpi" src="res/android/launcher-v2/ic_launcher_mdpi.png" />
+        <icon density="hdpi" src="res/android/launcher-v2/ic_launcher_hdpi.png" />
+        <icon density="xhdpi" src="res/android/launcher-v2/ic_launcher_xhdpi.png" />
+        <icon density="xxhdpi" src="res/android/launcher-v2/ic_launcher_xxhdpi.png" />
+        <icon density="xxxhdpi" src="res/android/launcher-v2/ic_launcher_xxxhdpi.png" />
+        <resource-file src="res/android/launcher-v2/ic_launcher.xml" target="app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml" />
+        <resource-file src="res/android/launcher-v2/pyforge_launcher_colors.xml" target="app/src/main/res/values/pyforge_launcher_colors.xml" />
+        <resource-file src="res/android/launcher-v2/ic_launcher_foreground.png" target="app/src/main/res/drawable-xxxhdpi/pyforge_launcher_foreground.png" />
+        <resource-file src="res/android/launcher-v2/ic_launcher_monochrome.png" target="app/src/main/res/drawable-xxxhdpi/pyforge_launcher_monochrome.png" />
     </platform>
     <plugin name="cordova-plugin-file" spec="^8.1.3" />
     <plugin name="cordova-plugin-saf" spec="../src/native-plugins/cordova-plugin-saf" />

@@ -37,6 +37,7 @@ declare global {
     isFile: boolean;
     isDirectory: boolean;
     name: string;
+    nativeURL: string | null;
     toURL(): string;
     getMetadata(
       success: (meta: CordovaMetadata) => void,
@@ -57,10 +58,6 @@ declare global {
 
   interface CordovaFileEntry extends CordovaEntry {
     file(success: (file: File) => void, error: (err: unknown) => void): void;
-    createWriter(
-      success: (writer: FileWriter) => void,
-      error: (err: unknown) => void,
-    ): void;
   }
 
   interface CordovaDirectoryReader {
@@ -87,16 +84,4 @@ declare global {
     ): void;
   }
 
-  /**
-   * From the old (never fully standardized, now legacy) File API: Writer
-   * spec — not part of TypeScript's built-in DOM lib, but still what
-   * cordova-plugin-file's FileEntry.createWriter() actually returns.
-   */
-  interface FileWriter {
-    write(data: Blob): void;
-    truncate(size: number): void;
-    seek(offset: number): void;
-    onwriteend: ((event: ProgressEvent) => void) | null;
-    onerror: ((event: unknown) => void) | null;
-  }
 }

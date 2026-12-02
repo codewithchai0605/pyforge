@@ -138,7 +138,7 @@ const status = () => $(".status-chip")?.textContent ?? "";
 const pf = () =>
   (
     window as unknown as {
-      pyforge: { editorManager: any; runPanel: any; router: any };
+      pyforge: { editorManager: any; runPanel: any; router: any; settings: any; runtime: any };
     }
   ).pyforge;
 /** What Android does when the Back button is pressed. */
@@ -191,8 +191,33 @@ await step(
     await waitFor("runtime label", () =>
       /Python 3\.\d+/.test($(".status-lang")?.textContent ?? ""),
     );
+    // The output assertions below exercise the classic DOM console.
+    pf().settings.terminalConsole.set(false);
   },
 );
+
+await step("Run is cancelled if Save before running fails", async () => {
+  const { editorManager, runtime, settings } = pf();
+  const saveAll = editorManager.saveAll;
+  const run = runtime.run;
+  let called = false;
+  try {
+    settings.saveOnRun.set(true);
+    editorManager.saveAll = async () => ({ saved: 0, failed: ["main.py"] });
+    runtime.run = (...args: any[]) => {
+      called = true;
+      return run(...args);
+    };
+    $<HTMLButtonElement>("#run-btn")!.click();
+    await waitFor("save failure notice", () =>
+      doc.body.textContent?.includes("Run cancelled. Could not save main.py."),
+    );
+    if (called) throw new Error("Python started after the save failed");
+  } finally {
+    editorManager.saveAll = saveAll;
+    runtime.run = run;
+  }
+});
 
 await step(
   "Run executes the starter program and the console shows its output",
@@ -372,6 +397,30 @@ await step("auto-save writes the edit shortly after typing stops", async () => {
     () => !pf().editorManager.activeFile.peek().dirty.peek(),
     6000,
   );
+});
+
+await step("renaming a dirty file keeps the open tab and its edits", async () => {
+  const { editorManager, settings } = pf();
+  settings.autoSave.set(false);
+  const file = editorManager.activeFile.peek();
+  const view = editorManager.editor;
+  view.dispatch({ changes: { from: 0, insert: "# keep through rename\n" } });
+  $<HTMLButtonElement>('button[aria-label="Open files drawer"]')!.click();
+  const row = await waitFor("file to rename", () => $(".tree-file"));
+  row.dispatchEvent(new window.MouseEvent("contextmenu"));
+  await waitFor("file menu", () => $('.dialog[role="menu"]'));
+  [...doc.querySelectorAll<HTMLButtonElement>(".sheet-item")]
+    .find((button) => button.querySelector(".sheet-label")?.textContent === "Rename")!
+    .click();
+  const name = await waitFor("rename field", () => $<HTMLInputElement>(".dialog-input"));
+  name.value = "renamed.py";
+  name.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter" }));
+  await waitFor("renamed tab", () => $(".tab-name")?.textContent === "renamed.py");
+  if (editorManager.activeFile.peek().id !== file.id ||
+      !editorManager.getValue().startsWith("# keep through rename") ||
+      !editorManager.activeFile.peek().dirty.peek()) {
+    throw new Error("rename replaced the tab or discarded its edits");
+  }
 });
 
 window.close();

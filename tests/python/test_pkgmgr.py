@@ -125,13 +125,16 @@ def android(monkeypatch, plat="android_24_arm64_v8a"):
 
 def test_install_resolves_dependencies_and_picks_newest(env, tmp_path):
     env.add("pypi", "app", *make_wheel("app", "1.0", requires=["lib>=1"]))
-    env.add("pypi", "app", *make_wheel("app", "2.0", requires=["lib>=1", "extra-thing; extra == 'x'", "winonly; sys_platform == 'win32'"]))
+    other_os = "linux" if sys.platform == "win32" else "win32"
+    env.add("pypi", "app", *make_wheel("app", "2.0", requires=[
+        "lib>=1", "extra-thing; extra == 'x'", f"other-os; sys_platform == '{other_os}'",
+    ]))
     env.add("pypi", "lib", *make_wheel("lib", "1.5"))
     env.add("pypi", "lib", *make_wheel("lib", "2.0b1"))  # pre-release must not win
     res = pkgmgr.install(["app"])
     assert {(i["name"], i["version"]) for i in res["installed"]} == {("app", "2.0"), ("lib", "1.5")}
     assert (tmp_path / "site/app/__init__.py").read_text() == "VERSION = '2.0'\n"
-    assert "winonly" not in env.pypi and not any("winonly" in h for h in env.hits)
+    assert not any("other-os" in hit for hit in env.hits)
     assert not any("extra-thing" in h for h in env.hits)
 
 
@@ -172,7 +175,8 @@ def test_android_rejects_manylinux_but_accepts_android_wheel_and_records_libs(en
     android(monkeypatch)
     env.add("pypi", "nat", *make_wheel("nat", "2.0", tag="cp312-cp312-manylinux_2_17_x86_64"))
     # Chaquopy-style build tag in the filename, plus a bundled native lib wheel.
-    env.add("chaquo", "nat", *make_wheel("nat", "1.0", build="0", tag="cp312-cp312-android_24_arm64_v8a",
+    cp = pkgmgr.tags.describe_platform()["cp"]
+    env.add("chaquo", "nat", *make_wheel("nat", "1.0", build="0", tag=f"{cp}-{cp}-android_24_arm64_v8a",
                                          requires=["chaquopy-libfoo"]))
     env.add("chaquo", "chaquopy-libfoo", *make_wheel(
         "chaquopy_libfoo", "1.0", build="0", tag="py3-none-android_24_arm64_v8a",
@@ -251,6 +255,35 @@ def test_reinstall_replaces_old_version_without_stale_files(env, tmp_path):
     pkgmgr.install(["lib>=2"])
     assert not (tmp_path / "site/lib/old.py").exists()
     assert pkgmgr.list_installed()[0]["version"] == "2.0"
+
+
+def test_failed_install_rolls_back_updates_and_new_packages(env, tmp_path, monkeypatch):
+    env.add("pypi", "lib", *make_wheel("lib", "1.0", files={
+        "lib/__init__.py": "previous",
+        "lib/old.py": "keep",
+    }))
+    pkgmgr.install(["lib==1.0"])
+    env.add("pypi", "lib", *make_wheel("lib", "2.0", files={"lib/__init__.py": "new"}))
+    env.add("pypi", "extra", *make_wheel("extra", "1.0"))
+    site = tmp_path / "site"
+    replace = pkgmgr.os.replace
+
+    def fail_after_updating_lib(source, target):
+        if os.fspath(target) == str(site / "extra-1.0.dist-info"):
+            raise OSError("simulated disk error")
+        replace(source, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pkgmgr.os, "replace", fail_after_updating_lib)
+        with pytest.raises(OSError, match="simulated disk error"):
+            pkgmgr.install(["lib==2.0", "extra"])
+
+    assert [(item["name"], item["version"]) for item in pkgmgr.list_installed()] == [("lib", "1.0")]
+    assert (site / "lib/__init__.py").read_text() == "previous"
+    assert (site / "lib/old.py").read_text() == "keep"
+    assert not (site / "extra").exists()
+    assert not list(site.glob(".pyforge-install-*"))
+    assert len(pkgmgr.install(["lib==2.0", "extra"])["installed"]) == 2
 
 
 def test_staleness_note_when_only_old_version_loadable(env, monkeypatch):

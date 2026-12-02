@@ -13,6 +13,7 @@ import android.os.RemoteException
 import com.chaquo.python.PyObject
 import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
+import java.io.File
 
 /**
  * Runs the user's Python in its own OS process (`android:process=":pythonN"`).
@@ -45,6 +46,7 @@ open class PythonRunnerService : Service() {
         const val MSG_EVENT = 100
 
         const val KEY_JSON = "json"
+        const val KEY_REQUEST_FILE = "requestFile"
         const val KEY_TEXT = "text"
         const val KEY_EOF = "eof"
         const val KEY_HOME = "home"
@@ -103,7 +105,8 @@ open class PythonRunnerService : Service() {
             api = module
             // start_run returns immediately; the script runs on a Python thread
             // and reports through the sink for as long as it lives.
-            module.callAttr("start_run", PySink { line -> send(line) }, data.getString(KEY_JSON, "{}"))
+            val path = checkNotNull(data.getString(KEY_REQUEST_FILE))
+            module.callAttr("start_run", PySink { line -> send(line) }, File(path).readText())
         } catch (e: Throwable) {
             // Startup failures (bad install, missing ABI) should be visible in
             // the console, not just in logcat.

@@ -153,6 +153,7 @@ async function start(): Promise<void> {
   // ---- running code ----------------------------------------------------------
   let handle: RunHandle | null = null;
   let lastRun: "file" | "repl" = "file";
+  let startingRun = false;
 
   const runPanel = createRunPanel({
     onInput: (text) => handle?.stdin(text),
@@ -261,44 +262,52 @@ async function start(): Promise<void> {
 
   async function runActive(): Promise<void> {
     const file = editorManager.activeFile.peek();
-    if (!file) return;
-    await stop();
-    if (settings.saveOnRun.peek()) {
-      const { failed } = await editorManager.saveAll();
-      if (failed.length) toast(`Could not save ${failed.join(", ")}`, "error");
+    if (!file || startingRun) return;
+    const code = editorManager.getValue();
+    startingRun = true;
+    try {
+      if (settings.saveOnRun.peek()) {
+        const { failed } = await editorManager.saveAll();
+        if (failed.length) {
+          toast(`Run cancelled. Could not save ${failed.join(", ")}.`, "error");
+          return;
+        }
+      }
+      await stop();
+      const current = editorManager.activeFiles.peek().find((f) => f.id === file.id);
+      if (!current) return;
+      lastRun = "file";
+      begin(`▶ ${current.name}`);
+      attach(runtime.run(workspace.buildRunRequest(current.url, current.name, code), onEvent));
+    } finally {
+      startingRun = false;
     }
-    lastRun = "file";
-    begin(`▶ ${file.name}`);
-    attach(
-      runtime.run(
-        workspace.buildRunRequest(
-          file.url,
-          file.name,
-          editorManager.getValue(),
-        ),
-        onEvent,
-      ),
-    );
   }
 
   async function openRepl(): Promise<void> {
-    await stop();
-    lastRun = "repl";
-    begin("Python shell");
-    attach(
-      runtime.run(
-        { mode: "repl", ...(workspace.kind === "dev" ? { cwd: "" } : {}) },
-        onEvent,
-      ),
-    );
+    if (startingRun) return;
+    startingRun = true;
+    try {
+      await stop();
+      lastRun = "repl";
+      begin("Python shell");
+      attach(
+        runtime.run(
+          { mode: "repl", ...(workspace.kind === "dev" ? { cwd: "" } : {}) },
+          onEvent,
+        ),
+      );
+    } finally {
+      startingRun = false;
+    }
   }
 
   // ---- files -----------------------------------------------------------------
   const fileBrowser = createFileBrowser({
     workspaceUrl: workspace.rootUrl,
     onOpenFile: openFile,
-    onDeleted: (url) => editorManager.closeByUrl(url),
-    onRenamed: (url) => editorManager.closeByUrl(url),
+    onDelete: (entry) => editorManager.deleteEntry(entry),
+    onRename: (entry, name, path) => editorManager.renameEntry(entry, name, path),
     setStatus: (message) => statusRight.set(message),
   });
   const searchPanel = createSearchPanel({
@@ -320,8 +329,8 @@ async function start(): Promise<void> {
     }
   };
 
-  const closeActiveFile = async (): Promise<void> => {
-    const file = editorManager.activeFile.peek();
+  const closeFile = async (id: string | undefined): Promise<void> => {
+    const file = editorManager.activeFiles.peek().find((f) => f.id === id);
     if (!file) return;
     if (file.dirty.peek()) {
       const discard = await confirmDialog({
@@ -385,6 +394,10 @@ async function start(): Promise<void> {
           toast(`Could not save ${failed.join(", ")}. Not exiting.`, "error");
           return;
         }
+        if (editorManager.activeFiles.peek().some((f) => f.dirty.peek())) {
+          toast("Some tabs still have unsaved changes.", "error");
+          return;
+        }
       }
     } else if (settings.confirmOnExit.peek()) {
       const ok = await confirmDialog({
@@ -413,7 +426,7 @@ async function start(): Promise<void> {
     editorHost,
     fileBrowser,
     searchPanel,
-    tabsBar: createTabsBar(editorManager),
+    tabsBar: createTabsBar(editorManager, (id) => void closeFile(id)),
     quickTools: createQuickTools(editorManager),
     selectionMenu: selectionMenu.el,
     runPanel,
@@ -430,7 +443,7 @@ async function start(): Promise<void> {
     onSave: () => void save(),
     onNewFile: () => void fileBrowser.createFile(),
     onOpenRepl: () => void openRepl(),
-    onCloseFile: () => void closeActiveFile(),
+    onCloseFile: () => void closeFile(editorManager.activeFile.peek()?.id),
     describeFile: (file) => {
       const rel = file.url ? workspace.relativePath(file.url) : null;
       if (rel !== null) {

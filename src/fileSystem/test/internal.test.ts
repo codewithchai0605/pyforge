@@ -6,11 +6,8 @@ import { JSDOM } from "jsdom";
  * cordova-plugin-file's real Entry/DirectoryReader/FileWriter objects only
  * exist on-device — there's no way to run genuinely against them here. What
  * IS real and worth exercising: internal.ts's own logic sitting on top of
- * that API (directory-read pagination, the truncate-then-write sequencing
- * needed to *overwrite* rather than append, and base64/text encoding) — so
- * this test fakes the Cordova-specific objects with a small in-memory tree,
- * but hands internal.ts jsdom's REAL Blob/File/FileReader/atob to do the
- * actual byte-level work, same objects a real WebView would use.
+ * that API (directory-read pagination and the native write contract). This
+ * test uses an in-memory tree and jsdom's Blob/File/FileReader for reads.
  */
 
 let windowRef: InstanceType<typeof JSDOM>["window"];
@@ -36,25 +33,6 @@ const { internalFs } = await import("../backends/internal");
 
 // --- A minimal in-memory stand-in for cordova-plugin-file's Entry family ---
 
-class FakeWriter {
-  onwriteend: ((event: unknown) => void) | null = null;
-  onerror: ((event: unknown) => void) | null = null;
-
-  constructor(private target: FakeFile) {}
-
-  truncate(_size: number): void {
-    this.target.blob = new windowRef.Blob([]);
-    queueMicrotask(() => this.onwriteend?.({}));
-  }
-
-  write(blob: Blob): void {
-    this.target.blob = blob;
-    queueMicrotask(() => this.onwriteend?.({}));
-  }
-
-  seek(_offset: number): void {}
-}
-
 class FakeFile {
   readonly isFile = true;
   readonly isDirectory = false;
@@ -70,6 +48,10 @@ class FakeFile {
 
   toURL() {
     return `fake:///${this.name}`;
+  }
+
+  get nativeURL() {
+    return `file:///workspace/${this.name}`;
   }
 
   getMetadata(
@@ -103,9 +85,6 @@ class FakeFile {
     success(new windowRef.File([this.blob], this.name));
   }
 
-  createWriter(success: (writer: FakeWriter) => void) {
-    success(new FakeWriter(this));
-  }
 }
 
 class FakeDirectory {
@@ -217,9 +196,11 @@ class FakeDirectory {
 }
 
 let root: FakeDirectory;
+let writeError: string | null;
 
 beforeEach(() => {
   root = new FakeDirectory("root");
+  writeError = null;
 
   function buildIndex(): Map<string, FakeFile | FakeDirectory> {
     const byUrl = new Map<string, FakeFile | FakeDirectory>();
@@ -247,6 +228,30 @@ beforeEach(() => {
     if (entry) success(entry);
     else error(`not found: ${url}`);
   };
+  Object.assign(globalThis, {
+    cordova: {
+      exec(
+        resolve: () => void,
+        reject: (error: string) => void,
+        service: string,
+        action: string,
+        [url, content, encoding]: [string, string, string],
+      ) {
+        assert.equal(service, "SAF");
+        assert.equal(action, "writeLocalFile");
+        const file = [...buildIndex().values()].find(
+          (entry): entry is FakeFile => entry instanceof FakeFile && entry.nativeURL === url,
+        );
+        assert.ok(file, "write must use Cordova's native file URL");
+        if (writeError) return reject(writeError);
+        const data = encoding === "base64"
+          ? Uint8Array.from(atob(content), (byte) => byte.charCodeAt(0)).buffer
+          : content;
+        file.blob = new windowRef.Blob([data]);
+        resolve();
+      },
+    },
+  });
 });
 
 test("writeFile then readFile round-trips plain text", async () => {
@@ -258,7 +263,7 @@ test("writeFile then readFile round-trips plain text", async () => {
   assert.equal(await file.readFile(), "hello world");
 });
 
-test("writeFile overwrites rather than appends (truncate-then-write sequencing)", async () => {
+test("writeFile requests a complete replacement", async () => {
   const fs = internalFs(root.toURL());
   const created = await fs.createFile("notes.txt");
   const file = internalFs(created.url);
@@ -271,6 +276,15 @@ test("writeFile overwrites rather than appends (truncate-then-write sequencing)"
     "short",
     "leftover bytes from the longer first write must not remain",
   );
+});
+
+test("a failed native write is reported and leaves the saved file readable", async () => {
+  const fs = internalFs(root.toURL());
+  const file = internalFs((await fs.createFile("notes.txt")).url);
+  await file.writeFile("saved text");
+  writeError = "out of space";
+  await assert.rejects(file.writeFile("new text"), (error) => error === "out of space");
+  assert.equal(await file.readFile(), "saved text");
 });
 
 test("base64 write/read round-trips exactly, including through real Blob/FileReader", async () => {
@@ -323,6 +337,16 @@ test("rename updates the name and returns the (possibly new) url", async () => {
 
   const atNewUrl = internalFs(renamed.url);
   assert.equal(await atNewUrl.exists(), true);
+});
+
+test("rename refuses to overwrite a sibling file", async () => {
+  const fs = internalFs(root.toURL());
+  const from = internalFs((await fs.createFile("from.txt")).url);
+  const to = internalFs((await fs.createFile("to.txt")).url);
+  await to.writeFile("keep this");
+  await assert.rejects(from.rename("to.txt"), /already exists/);
+  assert.equal(await from.exists(), true);
+  assert.equal(await to.readFile(), "keep this");
 });
 
 test("stat reports isDirectory correctly for both files and directories", async () => {

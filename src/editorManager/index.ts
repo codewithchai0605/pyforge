@@ -1,8 +1,10 @@
 import { signal, type Signal } from "xtags";
 import type { EditorView } from "@codemirror/view";
 import type { EditorState } from "@codemirror/state";
-import { createEditorView, createFileState } from "@/editor/createEditor";
-import { fsOperation } from "@/fileSystem";
+import { createEditorView, createFileState, fileLanguage } from "@/editor/createEditor";
+import { languageForFilename } from "@/editor/languages";
+import { fsOperation, type FileEntry } from "@/fileSystem";
+import { walkFiles } from "@/fileSystem/walk";
 
 let nextFileId = 1;
 
@@ -58,6 +60,7 @@ export class EditorManager {
    *  live buffer against. */
   private savedContents = new Map<string, string>();
   private updateListeners = new Set<() => void>();
+  private fileOperations = Promise.resolve();
 
   constructor(host: HTMLElement) {
     this.editor = createEditorView(host);
@@ -82,16 +85,12 @@ export class EditorManager {
     name: string,
     path: string | null = null,
   ): Promise<EditorFile> {
-    const existing = this.activeFiles.peek().find((f) => f.url === url);
-    if (existing) {
-      this.switchTo(existing.id);
-      return existing;
-    }
-
-    const content = await fsOperation(url).readFile();
-    const file = this.addFile(url, name, content, path);
-    this.switchTo(file.id);
-    return file;
+    return this.queueFileOperation(async () => {
+      const existing = this.activeFiles.peek().find((f) => f.url === url);
+      const file = existing ?? this.addFile(url, name, await fsOperation(url).readFile(), path);
+      this.switchTo(file.id);
+      return file;
+    });
   }
 
   /** Opens a new tab that isn't backed by any file on disk yet — either a
@@ -190,46 +189,72 @@ export class EditorManager {
   async save(): Promise<boolean> {
     const file = this.activeFile.peek();
     if (!file?.url) return false;
-    const content = this.getValue();
-    await fsOperation(file.url).writeFile(content);
-    this.savedContents.set(file.id, content);
-    file.dirty.set(false);
-    return true;
+    return this.queueFileOperation(async () => {
+      const current = this.activeFiles.peek().find((f) => f.id === file.id);
+      return current ? this.writeFile(current) : false;
+    });
   }
 
   /** Saves every open file that has unsaved changes and somewhere to be saved.
    *  The active file's live buffer lives in the view, the others in `states`.
    *  Returns how many files were written. Failures for one file don't stop the rest. */
   async saveAll(): Promise<{ saved: number; failed: string[] }> {
-    const active = this.activeFile.peek();
-    let saved = 0;
-    const failed: string[] = [];
-    for (const file of this.activeFiles.peek()) {
-      if (!file.url || !file.dirty.peek()) continue;
-      const state =
-        file.id === active?.id ? this.editor.state : this.states.get(file.id);
-      if (!state) continue;
-      const content = state.doc.toString();
-      try {
-        await fsOperation(file.url).writeFile(content);
-        this.savedContents.set(file.id, content);
-        file.dirty.set(false);
-        saved++;
-      } catch {
-        failed.push(file.name);
+    return this.queueFileOperation(async () => {
+      let saved = 0;
+      const failed: string[] = [];
+      for (const file of this.activeFiles.peek()) {
+        if (!file.dirty.peek()) continue;
+        try {
+          if (await this.writeFile(file)) saved++;
+        } catch {
+          failed.push(file.name);
+        }
       }
-    }
-    return { saved, failed };
+      return { saved, failed };
+    });
   }
 
-  /** Closes every tab whose file is `url` or lives inside the folder `url`
-   *  (used after a delete or rename, so no tab points at something gone). */
-  closeByUrl(url: string): void {
-    const prefix = url.endsWith("/") ? url : url + "/";
-    for (const file of [...this.activeFiles.peek()]) {
-      if (file.url && (file.url === url || file.url.startsWith(prefix)))
-        this.closeFile(file.id);
-    }
+  async renameEntry(entry: FileEntry, name: string, path: string): Promise<FileEntry> {
+    return this.queueFileOperation(async () => {
+      const affected = await this.filesUnder(entry);
+      const renamed = await fsOperation(entry.url).rename(name);
+      const parent = path.slice(0, path.lastIndexOf("/") + 1);
+      const renamedPath = parent + renamed.name;
+      const updates = new Map<string, { url: string; name: string; path: string }>();
+      if (entry.isDirectory) {
+        if (affected.size === 0) return renamed;
+        // Some SAF providers assign entirely new IDs to children on rename.
+        const isSaf = entry.url.startsWith("content://");
+        const byPath = new Map<string, string>();
+        if (isSaf) {
+          const { files } = await walkFiles(renamed.url, { maxFiles: Infinity, ignoreDirNames: [] });
+          for (const file of files) byPath.set(file.path, file.url);
+        }
+        const prefix = entry.url.replace(/\/$/, "") + "/";
+        const newPrefix = renamed.url.replace(/\/$/, "") + "/";
+        for (const [url, relative] of affected) {
+          updates.set(url, {
+            url: isSaf ? (byPath.get(relative) ?? url) : newPrefix + url.slice(prefix.length),
+            name: relative.slice(relative.lastIndexOf("/") + 1),
+            path: `${renamedPath}/${relative}`,
+          });
+        }
+      } else {
+        updates.set(entry.url, { url: renamed.url, name: renamed.name, path: renamedPath });
+      }
+      this.rebindFiles(updates);
+      return renamed;
+    });
+  }
+
+  async deleteEntry(entry: FileEntry): Promise<void> {
+    return this.queueFileOperation(async () => {
+      const affected = await this.filesUnder(entry);
+      await fsOperation(entry.url).delete();
+      for (const file of this.activeFiles.peek()) {
+        if (file.url && affected.has(file.url)) this.closeFile(file.id);
+      }
+    });
   }
 
   /** The active file's current buffer content. */
@@ -258,6 +283,70 @@ export class EditorManager {
 
   private notify(): void {
     this.updateListeners.forEach((cb) => cb());
+  }
+
+  private queueFileOperation<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.fileOperations.then(operation);
+    this.fileOperations = result.then(() => {}, () => {});
+    return result;
+  }
+
+  private fileState(id: string): EditorState | undefined {
+    return this.activeFile.peek()?.id === id ? this.editor.state : this.states.get(id);
+  }
+
+  private async writeFile(file: EditorFile): Promise<boolean> {
+    const state = this.fileState(file.id);
+    if (!file.url || !state) return false;
+    const content = state.doc.toString();
+    await fsOperation(file.url).writeFile(content);
+    const current = this.fileState(file.id);
+    if (current) {
+      this.savedContents.set(file.id, content);
+      file.dirty.set(current.doc.toString() !== content);
+    }
+    return true;
+  }
+
+  private async filesUnder(entry: FileEntry): Promise<Map<string, string>> {
+    if (!entry.isDirectory) return new Map([[entry.url, entry.name]]);
+    const openUrls = new Set(this.activeFiles.peek().map((file) => file.url));
+    if (!entry.url.startsWith("content://")) {
+      const prefix = entry.url.replace(/\/$/, "") + "/";
+      return new Map([...openUrls].flatMap((url) =>
+        url?.startsWith(prefix)
+          ? [[url, this.relativeChildPath(url, prefix)]]
+          : [],
+      ));
+    }
+    const tree = entry.url.split("/document/", 1)[0] + "/document/";
+    if (![...openUrls].some((url) => url?.startsWith(tree))) return new Map();
+    const { files } = await walkFiles(entry.url, { maxFiles: Infinity, ignoreDirNames: [], strict: true });
+    return new Map(files.filter((file) => openUrls.has(file.url)).map((file) => [file.url, file.path]));
+  }
+
+  private relativeChildPath(url: string, prefix: string): string {
+    const path = url.slice(prefix.length);
+    return url.startsWith("mem://") ? path : decodeURIComponent(path);
+  }
+
+  private rebindFiles(updates: Map<string, { url: string; name: string; path: string }>): void {
+    const active = this.activeFile.peek();
+    const files = this.activeFiles.peek().map((file) => {
+      const update = file.url && updates.get(file.url);
+      if (!update) return file;
+      if (file.name !== update.name) {
+        const effects = fileLanguage.reconfigure(languageForFilename(update.name) ?? []);
+        if (file.id === active?.id) this.editor.dispatch({ effects });
+        else {
+          const state = this.states.get(file.id);
+          if (state) this.states.set(file.id, state.update({ effects }).state);
+        }
+      }
+      return { ...file, ...update };
+    });
+    this.activeFiles.set(files);
+    if (active) this.activeFile.set(files.find((file) => file.id === active.id) ?? null);
   }
 
   private handleViewUpdate(fileId: string): void {

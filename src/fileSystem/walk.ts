@@ -45,11 +45,11 @@ const DEFAULT_MAX_FILES = 500;
  * unexpectedly large or deep folder can't make a caller (multi-file search,
  * currently the only caller) hang. Directories it can't read (permissions,
  * a race with some other app editing the same folder) are skipped rather
- * than failing the whole walk.
+ * than failing the whole walk, unless the caller requests a strict walk.
  */
 export async function walkFiles(
   rootUrl: string,
-  options: { maxFiles?: number; ignoreDirNames?: string[] } = {},
+  options: { maxFiles?: number; ignoreDirNames?: string[]; strict?: boolean } = {},
 ): Promise<WalkResult> {
   const maxFiles = options.maxFiles ?? DEFAULT_MAX_FILES;
   const ignore = new Set(options.ignoreDirNames ?? DEFAULT_IGNORED_DIR_NAMES);
@@ -62,7 +62,8 @@ export async function walkFiles(
     let entries: FileEntry[];
     try {
       entries = await fsOperation(url).listDir();
-    } catch {
+    } catch (error) {
+      if (options.strict) throw error;
       return;
     }
     for (const entry of entries) {

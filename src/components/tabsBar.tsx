@@ -4,42 +4,41 @@ import { fileIcon } from "./fileIcons";
 import { icon } from "./icons";
 
 /** The visible face of EditorManager.activeFiles/activeFile. Owns no state of its own. */
-export function createTabsBar(editorManager: EditorManager): HTMLElement {
+export function createTabsBar(editorManager: EditorManager, closeFile: (id: string) => void): HTMLElement {
   return (
     <div id="tabs-bar" role="tablist">
       <For each={editorManager.activeFiles} key={(file: EditorFile) => file.id}>
-        {(file: EditorFile) => Tab({ editorManager, file })}
+        {(_file, _index, file) => Tab(editorManager, file, closeFile)}
       </For>
     </div>
   ) as HTMLElement;
 }
 
-function Tab({
-  editorManager,
-  file,
-}: {
-  editorManager: EditorManager;
-  file: EditorFile;
-}): Node {
-  const isActive = computed(() => editorManager.activeFile()?.id === file.id);
+function Tab(
+  editorManager: EditorManager,
+  file: () => EditorFile,
+  closeFile: (id: string) => void,
+): Node {
+  const id = file().id;
+  const isActive = computed(() => editorManager.activeFile()?.id === id);
   const tab = (
     <div
       role="tab"
       tabindex={0}
       aria-selected={computed(() => String(isActive()))}
       class={computed(() => ({ tab: true, active: isActive() }))}
-      title={file.url ?? `${file.name} (not saved yet)`}
-      onClick={() => editorManager.switchTo(file.id)}
+      title={computed(() => file().url ?? `${file().name} (not saved yet)`)}
+      onClick={() => editorManager.switchTo(id)}
       onKeyDown={(e: KeyboardEvent) => {
-        if (e.key === "Enter" || e.key === " ") editorManager.switchTo(file.id);
+        if (e.key === "Enter" || e.key === " ") editorManager.switchTo(id);
       }}
     >
-      {fileIcon(file.name, false)}
-      <span class="tab-name">{file.name}</span>
+      {computed(() => fileIcon(file().name, false))}
+      <span class="tab-name">{computed(() => file().name)}</span>
       <span
         class={computed(() => ({
           "tab-dirty-dot": true,
-          visible: file.dirty(),
+          visible: file().dirty(),
         }))}
         title="Unsaved changes"
       />
@@ -47,10 +46,10 @@ function Tab({
         type="button"
         class="tab-close"
         title="Close"
-        aria-label={`Close ${file.name}`}
+        aria-label={computed(() => `Close ${file().name}`)}
         onClick={(e: Event) => {
           e.stopPropagation();
-          editorManager.closeFile(file.id);
+          closeFile(id);
         }}
       >
         {icon("x", 14)}
@@ -59,7 +58,7 @@ function Tab({
   ) as HTMLElement;
   // Keep the active tab in view when the bar scrolls horizontally.
   queueMicrotask(() => {
-    if (editorManager.activeFile.peek()?.id === file.id)
+    if (editorManager.activeFile.peek()?.id === id)
       tab.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   });
   return tab;

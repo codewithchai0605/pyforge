@@ -88,7 +88,7 @@ export async function createWorkspace(
       buildRunRequest(url, name, code) {
         if (url && url.startsWith(rootUrl)) {
           const abs = `${rootPath}/${decodeURIComponent(url.slice(rootUrl.length))}`;
-          return { path: abs, cwd: abs.slice(0, abs.lastIndexOf("/")) };
+          return { path: abs, cwd: abs.slice(0, abs.lastIndexOf("/")), code };
         }
         // content:// or never-saved: run the buffer from a scratch location.
         return {
@@ -102,16 +102,18 @@ export async function createWorkspace(
 
   const rootUrl = memoryEnsureDirectory(MEM_ROOT);
   await seedIfEmpty(rootUrl);
-  const hostRoot = info?.projects ?? "";
+  const hostRoot = info?.projects?.replace(/\\/g, "/") ?? "";
   return {
     rootUrl,
     kind: "dev",
     relativePath: (url) =>
       url.startsWith(rootUrl + "/") ? url.slice(rootUrl.length + 1) : null,
-    urlForPythonPath: (p) =>
-      hostRoot && p.startsWith(hostRoot + "/")
-        ? `${rootUrl}/${p.slice(hostRoot.length + 1)}`
-        : null,
+    urlForPythonPath(path) {
+      const normalized = path.replace(/\\/g, "/");
+      return hostRoot && normalized.startsWith(hostRoot + "/")
+        ? `${rootUrl}/${normalized.slice(hostRoot.length + 1)}`
+        : null;
+    },
     buildRunRequest(url, name, code) {
       const files = memorySnapshot(rootUrl);
       const rel =

@@ -5,6 +5,7 @@ import android.content.Intent;
 import android.content.UriPermission;
 import android.net.Uri;
 import android.provider.DocumentsContract;
+import android.system.Os;
 import android.util.Base64;
 
 import androidx.documentfile.provider.DocumentFile;
@@ -16,6 +17,8 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -66,6 +69,9 @@ public class SafPlugin extends CordovaPlugin {
                 return true;
             case "writeFile":
                 cordova.getThreadPool().execute(() -> writeFile(args, callbackContext));
+                return true;
+            case "writeLocalFile":
+                cordova.getThreadPool().execute(() -> writeLocalFile(args, callbackContext));
                 return true;
             case "createFile":
                 cordova.getThreadPool().execute(() -> createFile(args, callbackContext));
@@ -289,6 +295,39 @@ public class SafPlugin extends CordovaPlugin {
                 buffer.write(chunk, 0, n);
             }
             return buffer.toByteArray();
+        }
+    }
+
+    /** Commit a private workspace file only after the complete replacement is on disk. */
+    private void writeLocalFile(JSONArray args, CallbackContext callbackContext) {
+        File staged = null;
+        try {
+            Uri uri = Uri.parse(args.getString(0));
+            String path = uri.getPath();
+            if (!"file".equals(uri.getScheme()) || path == null || !path.startsWith("/")) {
+                throw new IOException("Expected a local file URL");
+            }
+            File target = new File(path).getCanonicalFile();
+            File appData = cordova.getActivity().getDataDir().getCanonicalFile();
+            if (!target.getPath().startsWith(appData.getPath() + File.separator) || !target.isFile()) {
+                throw new IOException("Private file is missing or inaccessible");
+            }
+            byte[] bytes = "base64".equals(args.getString(2))
+                ? Base64.decode(args.getString(1), Base64.DEFAULT)
+                : args.getString(1).getBytes(StandardCharsets.UTF_8);
+            staged = File.createTempFile(".pyforge-save-", ".tmp", target.getParentFile());
+            try (FileOutputStream out = new FileOutputStream(staged)) {
+                out.write(bytes);
+                Os.chmod(staged.getPath(), Os.stat(target.getPath()).st_mode & 0777);
+                out.getFD().sync();
+            }
+            // Both names are in the same directory. POSIX rename replaces atomically.
+            Os.rename(staged.getPath(), target.getPath());
+            callbackContext.success();
+        } catch (Exception e) {
+            callbackContext.error(String.valueOf(e.getMessage()));
+        } finally {
+            if (staged != null) staged.delete();
         }
     }
 

@@ -62,6 +62,7 @@ class PyRuntimePlugin : CordovaPlugin() {
         @Volatile var finished = false
         @Volatile var service: Messenger? = null
         var connection: ServiceConnection? = null
+        var requestFile: File? = null
         val queued = ArrayList<Message>()
     }
 
@@ -315,11 +316,34 @@ class PyRuntimePlugin : CordovaPlugin() {
             }
             if (r.finished) return@execute // stopped while Python was starting
 
+            val request = try {
+                // Binder has a shared size limit. Pass a filename so long editor
+                // buffers can run through the same service as small ones.
+                File.createTempFile("python-run-", ".json", context.cacheDir).also { file ->
+                    try {
+                        file.writeText(requestJson)
+                    } catch (error: Exception) {
+                        file.delete()
+                        throw error
+                    }
+                }
+            } catch (error: Exception) {
+                finish(r, -1, "Could not prepare the Python run: ${error.message}")
+                return@execute
+            }
+            synchronized(r) {
+                if (r.finished) {
+                    request.delete()
+                    return@execute
+                }
+                r.requestFile = request
+            }
+
             val d = dirs()
             val runMessage = Message.obtain(null, PythonRunnerService.MSG_RUN).apply {
                 replyTo = replies
                 data = Bundle().apply {
-                    putString(PythonRunnerService.KEY_JSON, requestJson)
+                    putString(PythonRunnerService.KEY_REQUEST_FILE, request.absolutePath)
                     putString(PythonRunnerService.KEY_HOME, d.home)
                     putString(PythonRunnerService.KEY_SITE, d.site)
                     putString(PythonRunnerService.KEY_PROJECTS, d.projects)
@@ -409,6 +433,10 @@ class PyRuntimePlugin : CordovaPlugin() {
         }
         r.connection = null
         r.service = null
+        synchronized(r) {
+            r.requestFile?.delete()
+            r.requestFile = null
+        }
         if (active === r) active = null
     }
 

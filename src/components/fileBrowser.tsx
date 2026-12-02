@@ -11,10 +11,8 @@ export interface FileBrowserOptions {
   workspaceUrl: string;
   /** `path` is relative to the opened root, for the titlebar breadcrumb. */
   onOpenFile(url: string, name: string, path: string | null): Promise<unknown>;
-  /** A file or folder was deleted (so open tabs on it should close). */
-  onDeleted(url: string): void;
-  /** A file or folder was renamed; tabs on the old URL should be closed. */
-  onRenamed(oldUrl: string): void;
+  onDelete(entry: FileEntry): Promise<void>;
+  onRename(entry: FileEntry, name: string, path: string): Promise<FileEntry>;
   setStatus(message: string): void;
 }
 
@@ -67,7 +65,7 @@ export function createFileBrowser(options: FileBrowserOptions): FileBrowser {
   const isWorkspace = computed(() => rootUrl() === options.workspaceUrl);
   const loading = signal(false);
   /** Where "new file/folder" goes: the last folder tapped, else the root. */
-  let targetDir = options.workspaceUrl;
+  let target = { url: options.workspaceUrl, path: "" };
 
   const tree = (<div class="file-tree" role="tree" />) as HTMLElement;
   const expanded = new Set<string>();
@@ -80,6 +78,7 @@ export function createFileBrowser(options: FileBrowserOptions): FileBrowser {
     container: HTMLElement,
     url: string,
     depth: number,
+    parentPath = "",
   ): Promise<void> {
     let entries: FileEntry[];
     try {
@@ -89,7 +88,7 @@ export function createFileBrowser(options: FileBrowserOptions): FileBrowser {
       return;
     }
     const rows = entries.map((entry) =>
-      createRow(entry, rootUrl.peek(), depth),
+      createRow(entry, parentPath ? `${parentPath}/${entry.name}` : entry.name, depth),
     );
     if (rows.length === 0 && depth === 0) {
       rows.push(
@@ -103,16 +102,9 @@ export function createFileBrowser(options: FileBrowserOptions): FileBrowser {
     container.replaceChildren(...rows);
   }
 
-  function relPath(url: string): string | null {
-    const root = rootUrl.peek();
-    if (url.startsWith(root))
-      return decodeURIComponent(url.slice(root.length)).replace(/^\//, "");
-    return null;
-  }
-
   function createRow(
     entry: FileEntry,
-    _root: string,
+    path: string,
     depth: number,
   ): HTMLElement {
     const children = (
@@ -140,7 +132,7 @@ export function createFileBrowser(options: FileBrowserOptions): FileBrowser {
       row.classList.toggle("open", open);
       if (open) {
         expanded.add(entry.url);
-        await renderChildren(children, entry.url, depth + 1);
+        await renderChildren(children, entry.url, depth + 1, path);
       } else {
         expanded.delete(entry.url);
         children.replaceChildren();
@@ -150,10 +142,10 @@ export function createFileBrowser(options: FileBrowserOptions): FileBrowser {
     row.addEventListener("click", () => {
       if (suppressClick) return;
       if (entry.isDirectory) {
-        targetDir = entry.url;
+        target = { url: entry.url, path };
         void setOpen(!row.classList.contains("open"));
       } else {
-        void options.onOpenFile(entry.url, entry.name, relPath(entry.url));
+        void options.onOpenFile(entry.url, entry.name, path);
       }
     });
 
@@ -165,7 +157,7 @@ export function createFileBrowser(options: FileBrowserOptions): FileBrowser {
       timer = setTimeout(() => {
         suppressClick = true;
         setTimeout(() => (suppressClick = false), 400);
-        void showActions(entry);
+        void showActions(entry, path);
       }, 480);
     });
     for (const ev of [
@@ -177,7 +169,7 @@ export function createFileBrowser(options: FileBrowserOptions): FileBrowser {
       row.addEventListener(ev, cancel);
     row.addEventListener("contextmenu", (e) => {
       e.preventDefault();
-      void showActions(entry);
+      void showActions(entry, path);
     });
 
     wrapper.append(row, children);
@@ -185,7 +177,7 @@ export function createFileBrowser(options: FileBrowserOptions): FileBrowser {
     return wrapper;
   }
 
-  async function showActions(entry: FileEntry): Promise<void> {
+  async function showActions(entry: FileEntry, path: string): Promise<void> {
     const choice = await sheetDialog(entry.name, [
       ...(entry.isDirectory
         ? [
@@ -212,10 +204,10 @@ export function createFileBrowser(options: FileBrowserOptions): FileBrowser {
     if (!choice) return;
     try {
       if (choice === "new-file") {
-        targetDir = entry.url;
+        target = { url: entry.url, path };
         await createFile();
       } else if (choice === "new-folder") {
-        targetDir = entry.url;
+        target = { url: entry.url, path };
         await createFolder();
       } else if (choice === "rename") {
         const name = await promptDialog({
@@ -226,8 +218,11 @@ export function createFileBrowser(options: FileBrowserOptions): FileBrowser {
           selectStem: !entry.isDirectory,
         });
         if (!name || name === entry.name) return;
-        await fsOperation(entry.url).rename(name);
-        options.onRenamed(entry.url);
+        const renamed = await options.onRename(entry, name, path);
+        if (expanded.delete(entry.url)) expanded.add(renamed.url);
+        if (entry.isDirectory && (target.path === path || target.path.startsWith(path + "/"))) {
+          target = { url: renamed.url, path: path.slice(0, path.lastIndexOf("/") + 1) + renamed.name };
+        }
         await refresh();
       } else {
         const ok = await confirmDialog({
@@ -239,8 +234,11 @@ export function createFileBrowser(options: FileBrowserOptions): FileBrowser {
           danger: true,
         });
         if (!ok) return;
-        await fsOperation(entry.url).delete();
-        options.onDeleted(entry.url);
+        await options.onDelete(entry);
+        expanded.delete(entry.url);
+        if (entry.isDirectory && (target.path === path || target.path.startsWith(path + "/"))) {
+          target = { url: rootUrl.peek(), path: "" };
+        }
         await refresh();
       }
     } catch (e) {
@@ -258,7 +256,7 @@ export function createFileBrowser(options: FileBrowserOptions): FileBrowser {
   }
 
   async function createFile(): Promise<void> {
-    const dir = targetDir;
+    const { url: dir, path } = target;
     const template = await sheetDialog(
       "New file",
       TEMPLATES.map((t) => ({
@@ -283,14 +281,14 @@ export function createFileBrowser(options: FileBrowserOptions): FileBrowser {
         await fsOperation(entry.url).writeFile(template.content);
       expanded.add(dir);
       await refresh();
-      await options.onOpenFile(entry.url, entry.name, relPath(entry.url));
+      await options.onOpenFile(entry.url, entry.name, path ? `${path}/${entry.name}` : entry.name);
     } catch (e) {
       options.setStatus(`Could not create file: ${errorText(e)}`);
     }
   }
 
   async function createFolder(): Promise<void> {
-    const dir = targetDir;
+    const { url: dir } = target;
     const name = await promptDialog({
       title: "New folder",
       placeholder: "folder name",
@@ -313,7 +311,7 @@ export function createFileBrowser(options: FileBrowserOptions): FileBrowser {
       const info = await saf.stat(url);
       rootUrl.set(url);
       rootName.set(info.name ?? "Folder");
-      targetDir = url;
+      target = { url, path: "" };
       expanded.clear();
       options.setStatus("Folder opened");
       await refresh();
@@ -325,7 +323,7 @@ export function createFileBrowser(options: FileBrowserOptions): FileBrowser {
   async function backToWorkspace(): Promise<void> {
     rootUrl.set(options.workspaceUrl);
     rootName.set("Workspace");
-    targetDir = options.workspaceUrl;
+    target = { url: options.workspaceUrl, path: "" };
     expanded.clear();
     await refresh();
   }

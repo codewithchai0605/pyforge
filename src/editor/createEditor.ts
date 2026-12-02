@@ -1,4 +1,4 @@
-import { EditorState, type Extension } from "@codemirror/state";
+import { Compartment, EditorState, type Extension } from "@codemirror/state";
 import {
   EditorView,
   keymap,
@@ -12,6 +12,7 @@ import {
   history,
   historyKeymap,
   indentWithTab,
+  redo,
 } from "@codemirror/commands";
 import {
   autocompletion,
@@ -30,6 +31,8 @@ import { openSearchPanel, search } from "@codemirror/search";
 import { oneDark } from "@codemirror/theme-one-dark";
 import { languageForFilename } from "./languages";
 import { keyModifierInput } from "./modifiers";
+
+export const fileLanguage = new Compartment();
 
 /**
  * Extensions every open file's EditorState is built with — not just
@@ -69,6 +72,7 @@ function baseExtensions(
       ...completionKeymap,
       ...defaultKeymap,
       ...historyKeymap,
+      { key: "Mod-Shift-z", run: redo, preventDefault: true },
       indentWithTab,
     ]),
     oneDark,
@@ -94,7 +98,7 @@ export function createFileState(
   const language = languageForFilename(filename);
   return EditorState.create({
     doc: content,
-    extensions: [...baseExtensions(onUpdate), language ?? []],
+    extensions: [...baseExtensions(onUpdate), fileLanguage.of(language ?? [])],
   });
 }
 

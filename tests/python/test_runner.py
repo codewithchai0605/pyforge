@@ -31,6 +31,15 @@ def test_syntax_error_reported_cleanly(host, script):
     assert "SyntaxError" in host.stderr and "runner.py" not in host.stderr
 
 
+def test_run_uses_editor_source_and_real_path_for_traceback(host, script):
+    path = script("raise ValueError('saved version')\n")
+    host.run(path=path, code="raise RuntimeError('editor version')\n")
+    assert host.finish()["code"] == 1
+    assert "main.py" in host.stderr
+    assert "raise RuntimeError('editor version')" in host.stderr
+    assert "saved version" not in host.stderr
+
+
 def test_sys_exit_codes(host, script):
     host.run(path=script("import sys; sys.exit(7)"))
     assert host.finish()["code"] == 7
